@@ -4,8 +4,6 @@
 
 <h1 align="center">Osqira</h1>
 
-<p align="center">Computing without compromise.</p>
-
 <p align="center">
   <a href="#development-status"><img src="assets/badges/status.svg" alt="Status: pre-development"></a>
   <a href="#planned-foundation"><img src="assets/badges/stack.svg" alt="Planned stack: Rust, Wayland and Smithay"></a>
