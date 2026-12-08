@@ -3,5 +3,6 @@ name = "osqira"
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
-smithay = { version = "0.7.0", default-features = false }
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.8"
+smithay = { version = "0.7.0", default-features = false, features = ["backend_winit"] }
