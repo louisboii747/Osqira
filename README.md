@@ -14,9 +14,24 @@ Osqira is a free, open-source Linux desktop project. The plan is to build it in 
 
 ## Development status
 
-Osqira is in pre-development. This repository contains documentation, artwork, and an MIT license. There is no Rust source, Cargo manifest, compositor, or desktop shell yet.
+Osqira is in pre-development. The current Rust prototype uses Smithay to open a window and render a solid background in an existing Linux desktop session.
 
-Everything below is planned. Build instructions will follow the first working code; supported distributions, hardware requirements, and release dates are still undecided.
+## Build and run
+
+Install a Rust toolchain that supports the 2024 edition. On Ubuntu and Debian, install the native dependencies and build from the repository root.
+
+```sh
+sudo apt install build-essential libxkbcommon-dev libegl1
+cargo build --locked
+```
+
+Smithay links against `libxkbcommon`. If the linker reports `unable to find library -lxkbcommon`, install `libxkbcommon-dev` for the linker file.
+
+Run the prototype from a Wayland or X11 desktop session.
+
+```sh
+cargo run --locked
+```
 
 ## The desktop we want to build
 
@@ -58,7 +73,7 @@ These milestones describe the intended order of work. None is complete, and the 
 
 At this stage, useful contributions include architecture proposals, desktop interaction designs, accessibility requirements, and documentation. For a proposal, describe the problem, the expected behaviour, and a small first step we can evaluate.
 
-There is no development setup or code contribution guide yet. Those will be added with the first implementation. Keep proposed work labelled as planned until it is available in the repository.
+Keep proposed work labelled as planned until it is available in the repository.
 
 ## License
 
