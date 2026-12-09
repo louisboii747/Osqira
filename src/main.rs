@@ -1,5 +1,19 @@
 use std::{error::Error, process::ExitCode};
 
+#[cfg(target_os = "linux")]
+use smithay::{
+    backend::{
+        SwapBuffersError,
+        renderer::{Color32F, Frame, Renderer, gles::GlesRenderer},
+        winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
+    },
+    reexports::{
+        calloop::EventLoop,
+        winit::{dpi::PhysicalSize, window::Window},
+    },
+    utils::{Rectangle, Transform},
+};
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -17,18 +31,6 @@ fn main() -> ExitCode {
 
 #[cfg(target_os = "linux")]
 fn run() -> Result<(), Box<dyn Error>> {
-    use smithay::{
-        backend::{
-            SwapBuffersError,
-            renderer::gles::GlesRenderer,
-            winit::{WinitEvent, init_from_attributes},
-        },
-        reexports::{
-            calloop::EventLoop,
-            winit::{dpi::PhysicalSize, window::Window},
-        },
-    };
-
     let _egl = unsafe { libloading::Library::new("libEGL.so.1") }
         .map_err(|error| format!("could not load libEGL.so.1: {error}"))?;
     let attributes = Window::default_attributes()
@@ -49,12 +51,8 @@ fn run() -> Result<(), Box<dyn Error>> {
             match event {
                 WinitEvent::CloseRequested => *exit = Some(Ok(())),
                 WinitEvent::Resized { .. } => backend.window().request_redraw(),
-                WinitEvent::Redraw if !backend.window_size().is_empty() => {
-                    let result = backend
-                        .bind()
-                        .map(|_| ())
-                        .and_then(|()| backend.submit(None));
-                    if let Err(error) = result {
+                WinitEvent::Redraw => {
+                    if let Err(error) = redraw(&mut backend) {
                         *exit = Some(Err(error));
                     }
                 }
@@ -70,6 +68,26 @@ fn run() -> Result<(), Box<dyn Error>> {
             return result.map_err(Into::into);
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn redraw(backend: &mut WinitGraphicsBackend<GlesRenderer>) -> Result<(), SwapBuffersError> {
+    let size = backend.window_size();
+    if size.is_empty() {
+        return Ok(());
+    }
+
+    {
+        let (renderer, mut framebuffer) = backend.bind()?;
+        let mut frame = renderer.render(&mut framebuffer, size, Transform::Normal)?;
+        frame.clear(
+            Color32F::new(0.055, 0.063, 0.078, 1.0),
+            &[Rectangle::from_size(size)],
+        )?;
+        let _ = frame.finish()?;
+    }
+
+    backend.submit(None)
 }
 
 #[cfg(not(target_os = "linux"))]
