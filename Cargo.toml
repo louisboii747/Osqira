@@ -5,4 +5,4 @@ edition = "2024"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8"
-smithay = { version = "0.7.0", default-features = false, features = ["backend_winit"] }
+smithay = { version = "0.7.0", default-features = false, features = ["backend_winit", "wayland_frontend"] }

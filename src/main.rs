@@ -1,6 +1,9 @@
 use std::{error::Error, process::ExitCode};
 
 #[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
 use smithay::{
     backend::{
         SwapBuffersError,
@@ -8,10 +11,12 @@ use smithay::{
         winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
     reexports::{
-        calloop::EventLoop,
+        calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+        wayland_server::Display,
         winit::{dpi::PhysicalSize, window::Window},
     },
     utils::{Rectangle, Transform},
+    wayland::socket::ListeningSocketSource,
 };
 
 fn main() -> ExitCode {
@@ -40,8 +45,9 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (mut backend, window_events) = init_from_attributes::<GlesRenderer>(attributes)?;
 
     let mut event_loop = EventLoop::try_new()?;
+    let handle = event_loop.handle();
     backend.window().request_redraw();
-    event_loop.handle().insert_source(
+    handle.insert_source(
         window_events,
         move |event, _, exit: &mut Option<Result<(), SwapBuffersError>>| {
             if exit.is_some() {
@@ -60,6 +66,27 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         },
     )?;
+
+    let display = Display::<()>::new()?;
+    let mut display_handle = display.handle();
+    let socket = ListeningSocketSource::new_auto()?;
+    let socket_name = socket.socket_name().to_string_lossy().into_owned();
+    handle.insert_source(socket, move |stream, _, _| {
+        if let Err(error) = display_handle.insert_client(stream, Arc::new(())) {
+            eprintln!("Osqira: could not register Wayland client: {error}");
+        }
+    })?;
+    handle.insert_source(
+        Generic::new(display, Interest::READ, Mode::Level),
+        |_, display, _| {
+            // SAFETY: Dispatch and flush keep the registered display and its file descriptor alive.
+            let display = unsafe { display.get_mut() };
+            display.dispatch_clients(&mut ())?;
+            display.flush_clients()?;
+            Ok(PostAction::Continue)
+        },
+    )?;
+    eprintln!("Osqira: listening on Wayland socket {socket_name}");
 
     let mut exit = None;
     loop {
