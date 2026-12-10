@@ -10,20 +10,29 @@ use smithay::{
         renderer::{Color32F, Frame, Renderer, gles::GlesRenderer},
         winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
-    delegate_compositor, delegate_shm,
+    delegate_compositor, delegate_shm, delegate_xdg_shell,
+    input::{SeatHandler, SeatState},
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         wayland_server::{
-            Client, Display,
+            Client, Display, Resource,
             backend::ClientData,
-            protocol::{wl_buffer::WlBuffer, wl_surface::WlSurface},
+            protocol::{
+                wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
+            },
         },
         winit::{dpi::PhysicalSize, window::Window},
     },
-    utils::{Rectangle, Transform},
+    utils::{Rectangle, Serial, Transform},
     wayland::{
         buffer::BufferHandler,
-        compositor::{CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{
+            BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
+            SurfaceAttributes, with_states,
+        },
+        shell::xdg::{
+            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+        },
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
     },
@@ -33,6 +42,8 @@ use smithay::{
 struct State {
     compositor_state: CompositorState,
     shm_state: ShmState,
+    xdg_shell_state: XdgShellState,
+    seat_state: SeatState<Self>,
     exit: Option<Result<(), SwapBuffersError>>,
 }
 
@@ -55,7 +66,30 @@ impl CompositorHandler for State {
         &client.get_data::<ClientState>().unwrap().compositor_state
     }
 
-    fn commit(&mut self, _surface: &WlSurface) {}
+    fn commit(&mut self, surface: &WlSurface) {
+        let Some(toplevel) = self
+            .xdg_shell_state
+            .toplevel_surfaces()
+            .iter()
+            .find(|toplevel| toplevel.wl_surface() == surface)
+        else {
+            return;
+        };
+
+        let has_buffer = with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            matches!(
+                attributes.current().buffer,
+                Some(BufferAssignment::NewBuffer(_))
+            )
+        });
+
+        if has_buffer {
+            toplevel.ensure_configured();
+        } else if !toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -70,10 +104,83 @@ impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
 }
 
+// Smithay's XDG popup dispatch requires a seat handler even with an empty seat state.
+#[cfg(target_os = "linux")]
+impl SeatHandler for State {
+    type KeyboardFocus = WlSurface;
+    type PointerFocus = WlSurface;
+    type TouchFocus = WlSurface;
+
+    fn seat_state(&mut self) -> &mut SeatState<Self> {
+        &mut self.seat_state
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl XdgShellHandler for State {
+    fn xdg_shell_state(&mut self) -> &mut XdgShellState {
+        &mut self.xdg_shell_state
+    }
+
+    fn new_toplevel(&mut self, surface: ToplevelSurface) {
+        eprintln!(
+            "Osqira: created XDG toplevel {}",
+            surface.xdg_toplevel().id()
+        );
+    }
+
+    fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        eprintln!(
+            "Osqira: destroyed XDG toplevel {}",
+            surface.xdg_toplevel().id()
+        );
+    }
+
+    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
+        surface.send_popup_done();
+    }
+
+    fn grab(&mut self, _surface: PopupSurface, _seat: WlSeat, _serial: Serial) {}
+
+    fn reposition_request(
+        &mut self,
+        _surface: PopupSurface,
+        _positioner: PositionerState,
+        _token: u32,
+    ) {
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        configure_existing_toplevel(&surface);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        configure_existing_toplevel(&surface);
+    }
+
+    fn fullscreen_request(&mut self, surface: ToplevelSurface, _output: Option<WlOutput>) {
+        configure_existing_toplevel(&surface);
+    }
+
+    fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
+        configure_existing_toplevel(&surface);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn configure_existing_toplevel(surface: &ToplevelSurface) {
+    // The first configure must wait for a bufferless commit.
+    if surface.is_initial_configure_sent() {
+        surface.send_configure();
+    }
+}
+
 #[cfg(target_os = "linux")]
 delegate_compositor!(State);
 #[cfg(target_os = "linux")]
 delegate_shm!(State);
+#[cfg(target_os = "linux")]
+delegate_xdg_shell!(State);
 
 fn main() -> ExitCode {
     match run() {
@@ -125,6 +232,8 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut state = State {
         compositor_state: CompositorState::new::<State>(&display_handle),
         shm_state: ShmState::new::<State>(&display_handle, []),
+        xdg_shell_state: XdgShellState::new_with_capabilities::<State>(&display_handle, []),
+        seat_state: SeatState::new(),
         exit: None,
     };
     let socket = ListeningSocketSource::new_auto()?;
