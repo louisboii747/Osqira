@@ -14,7 +14,7 @@ Osqira is a free, open-source Linux desktop project. The plan is to build it in 
 
 ## Development status
 
-Osqira is in pre-development. The current Rust prototype uses Smithay to open a window and render a solid background in an existing Linux desktop session.
+Osqira is in pre-development. The current Rust prototype uses Smithay to run as a nested Wayland compositor inside an existing Linux desktop session. It renders XDG toplevels backed by shared-memory buffers at a fixed position in its window.
 
 ## Build and run
 
@@ -32,6 +32,8 @@ Run the prototype from a Wayland or X11 desktop session.
 ```sh
 cargo run --locked
 ```
+
+To try client rendering, run `WAYLAND_DISPLAY=wayland-1 weston-simple-shm` in a second terminal, substituting the socket name printed by Osqira.
 
 ## The desktop we want to build
 

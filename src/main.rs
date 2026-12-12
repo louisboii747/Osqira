@@ -1,13 +1,21 @@
 use std::{error::Error, process::ExitCode};
 
 #[cfg(target_os = "linux")]
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 #[cfg(target_os = "linux")]
 use smithay::{
     backend::{
         SwapBuffersError,
-        renderer::{Color32F, Frame, Renderer, gles::GlesRenderer},
+        renderer::{
+            Color32F, Frame, Renderer,
+            element::{
+                Element, Id, Kind,
+                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
+            },
+            gles::GlesRenderer,
+            utils::{draw_render_elements, on_commit_buffer_handler, with_renderer_surface_state},
+        },
         winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
     delegate_compositor, delegate_shm, delegate_xdg_shell,
@@ -28,10 +36,12 @@ use smithay::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, with_states,
+            SurfaceAttributes, TraversalAction, get_parent, with_states,
+            with_surface_tree_downward,
         },
         shell::xdg::{
             PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
+            XdgToplevelSurfaceData,
         },
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
@@ -40,6 +50,7 @@ use smithay::{
 
 #[cfg(target_os = "linux")]
 struct State {
+    backend: WinitGraphicsBackend<GlesRenderer>,
     compositor_state: CompositorState,
     shm_state: ShmState,
     xdg_shell_state: XdgShellState,
@@ -67,27 +78,53 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        let Some(toplevel) = self
+        let toplevel = self
             .xdg_shell_state
             .toplevel_surfaces()
             .iter()
-            .find(|toplevel| toplevel.wl_surface() == surface)
-        else {
-            return;
-        };
+            .find(|toplevel| toplevel.wl_surface() == surface);
 
-        let has_buffer = with_states(surface, |states| {
-            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-            matches!(
-                attributes.current().buffer,
-                Some(BufferAssignment::NewBuffer(_))
-            )
-        });
+        if let Some(toplevel) = toplevel {
+            // Check the attachment before the renderer consumes it.
+            let (has_attachment, removes_buffer) = with_states(surface, |states| {
+                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+                let buffer = &attributes.current().buffer;
+                (
+                    matches!(buffer, Some(BufferAssignment::NewBuffer(_))),
+                    matches!(buffer, Some(BufferAssignment::Removed)),
+                )
+            });
 
-        if has_buffer {
-            toplevel.ensure_configured();
-        } else if !toplevel.is_initial_configure_sent() {
-            toplevel.send_configure();
+            if has_attachment {
+                if !toplevel.ensure_configured() {
+                    return;
+                }
+            } else if removes_buffer
+                && with_renderer_surface_state(surface, |state| state.buffer().is_some())
+                    .unwrap_or(false)
+            {
+                // Unmapping invalidates the old configure and its acknowledgement.
+                with_states(surface, |states| {
+                    if let Some(role) = states.data_map.get::<XdgToplevelSurfaceData>()
+                        && let Ok(mut role) = role.lock()
+                    {
+                        *role = Default::default();
+                    }
+                });
+            } else if !toplevel.is_initial_configure_sent() {
+                toplevel.send_configure();
+            }
+        }
+
+        on_commit_buffer_handler::<Self>(surface);
+        if toplevel.is_some() || get_parent(surface).is_some() {
+            self.backend.window().request_redraw();
+        }
+    }
+
+    fn destroyed(&mut self, surface: &WlSurface) {
+        if get_parent(surface).is_some() {
+            self.backend.window().request_redraw();
         }
     }
 }
@@ -130,6 +167,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        self.backend.window().request_redraw();
         eprintln!(
             "Osqira: destroyed XDG toplevel {}",
             surface.xdg_toplevel().id()
@@ -205,10 +243,11 @@ fn run() -> Result<(), Box<dyn Error>> {
         .with_title("Osqira")
         .with_inner_size(PhysicalSize::new(1280, 800))
         .with_resizable(true);
-    let (mut backend, window_events) = init_from_attributes::<GlesRenderer>(attributes)?;
+    let (backend, window_events) = init_from_attributes::<GlesRenderer>(attributes)?;
 
     let mut event_loop = EventLoop::try_new()?;
     let handle = event_loop.handle();
+    let start = Instant::now();
     backend.window().request_redraw();
     handle.insert_source(window_events, move |event, _, state: &mut State| {
         if state.exit.is_some() {
@@ -217,9 +256,13 @@ fn run() -> Result<(), Box<dyn Error>> {
 
         match event {
             WinitEvent::CloseRequested => state.exit = Some(Ok(())),
-            WinitEvent::Resized { .. } => backend.window().request_redraw(),
+            WinitEvent::Resized { .. } => state.backend.window().request_redraw(),
             WinitEvent::Redraw => {
-                if let Err(error) = redraw(&mut backend) {
+                if let Err(error) = redraw(
+                    &mut state.backend,
+                    state.xdg_shell_state.toplevel_surfaces(),
+                    start,
+                ) {
                     state.exit = Some(Err(error));
                 }
             }
@@ -230,6 +273,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let display = Display::<State>::new()?;
     let mut display_handle = display.handle();
     let mut state = State {
+        backend,
         compositor_state: CompositorState::new::<State>(&display_handle),
         shm_state: ShmState::new::<State>(&display_handle, []),
         xdg_shell_state: XdgShellState::new_with_capabilities::<State>(&display_handle, []),
@@ -238,18 +282,20 @@ fn run() -> Result<(), Box<dyn Error>> {
     };
     let socket = ListeningSocketSource::new_auto()?;
     let socket_name = socket.socket_name().to_string_lossy().into_owned();
+    let mut client_registration = display_handle.clone();
     handle.insert_source(socket, move |stream, _, _| {
-        if let Err(error) = display_handle.insert_client(stream, Arc::new(ClientState::default())) {
+        if let Err(error) =
+            client_registration.insert_client(stream, Arc::new(ClientState::default()))
+        {
             eprintln!("Osqira: could not register Wayland client: {error}");
         }
     })?;
     handle.insert_source(
         Generic::new(display, Interest::READ, Mode::Level),
         |_, display, state| {
-            // SAFETY: Dispatch and flush keep the registered display and its file descriptor alive.
+            // SAFETY: Dispatch keeps the registered display and its file descriptor alive.
             let display = unsafe { display.get_mut() };
             display.dispatch_clients(state)?;
-            display.flush_clients()?;
             Ok(PostAction::Continue)
         },
     )?;
@@ -260,27 +306,77 @@ fn run() -> Result<(), Box<dyn Error>> {
         if let Some(result) = state.exit {
             return result.map_err(Into::into);
         }
+        display_handle.flush_clients()?;
     }
 }
 
 #[cfg(target_os = "linux")]
-fn redraw(backend: &mut WinitGraphicsBackend<GlesRenderer>) -> Result<(), SwapBuffersError> {
+fn redraw(
+    backend: &mut WinitGraphicsBackend<GlesRenderer>,
+    toplevels: &[ToplevelSurface],
+    start: Instant,
+) -> Result<(), SwapBuffersError> {
     let size = backend.window_size();
     if size.is_empty() {
         return Ok(());
     }
 
-    {
+    let bounds = Rectangle::from_size(size);
+    let scale = 1.0;
+    let elements = {
         let (renderer, mut framebuffer) = backend.bind()?;
-        let mut frame = renderer.render(&mut framebuffer, size, Transform::Normal)?;
-        frame.clear(
-            Color32F::new(0.055, 0.063, 0.078, 1.0),
-            &[Rectangle::from_size(size)],
-        )?;
+        // shortcut: toplevels share a fixed origin until window placement is implemented.
+        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = toplevels
+            .iter()
+            .rev()
+            .flat_map(|toplevel| {
+                render_elements_from_surface_tree(
+                    renderer,
+                    toplevel.wl_surface(),
+                    (32, 32),
+                    scale,
+                    1.0,
+                    Kind::Unspecified,
+                )
+            })
+            .collect();
+        // EGL window buffers use a bottom-left origin.
+        let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
+        frame.clear(Color32F::new(0.055, 0.063, 0.078, 1.0), &[bounds])?;
+        draw_render_elements::<GlesRenderer, _, _>(&mut frame, scale, &elements, &[bounds])?;
         let _ = frame.finish()?;
-    }
+        elements
+    };
 
-    backend.submit(None)
+    backend.submit(None)?;
+    let time = start.elapsed().as_millis() as u32;
+    let on_screen: HashSet<_> = elements
+        .iter()
+        .filter(|element| element.geometry(scale.into()).overlaps(bounds))
+        .map(Element::id)
+        .collect();
+    for toplevel in toplevels {
+        with_surface_tree_downward(
+            toplevel.wl_surface(),
+            (),
+            |_, _, &()| TraversalAction::DoChildren(()),
+            |surface, states, &()| {
+                if on_screen.contains(&Id::from(surface)) {
+                    for callback in states
+                        .cached_state
+                        .get::<SurfaceAttributes>()
+                        .current()
+                        .frame_callbacks
+                        .drain(..)
+                    {
+                        callback.done(time);
+                    }
+                }
+            },
+            |_, _, &()| true,
+        );
+    }
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
