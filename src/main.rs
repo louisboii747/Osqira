@@ -9,16 +9,14 @@ use smithay::{
         SwapBuffersError,
         renderer::{
             Color32F, Frame, Renderer,
-            element::{
-                Element, Id, Kind,
-                surface::{WaylandSurfaceRenderElement, render_elements_from_surface_tree},
-            },
+            element::{Element, Id},
             gles::GlesRenderer,
-            utils::{draw_render_elements, on_commit_buffer_handler, with_renderer_surface_state},
+            utils::{draw_render_elements, on_commit_buffer_handler},
         },
         winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
     },
     delegate_compositor, delegate_shm, delegate_xdg_shell,
+    desktop::{Space, Window},
     input::{SeatHandler, SeatState},
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
@@ -29,14 +27,14 @@ use smithay::{
                 wl_buffer::WlBuffer, wl_output::WlOutput, wl_seat::WlSeat, wl_surface::WlSurface,
             },
         },
-        winit::{dpi::PhysicalSize, window::Window},
+        winit::{dpi::PhysicalSize, window::Window as WinitWindow},
     },
-    utils::{Rectangle, Serial, Transform},
+    utils::{Logical, Point, Rectangle, Serial, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
             BufferAssignment, CompositorClientState, CompositorHandler, CompositorState,
-            SurfaceAttributes, TraversalAction, get_parent, with_states,
+            SurfaceAttributes, TraversalAction, get_parent, is_sync_subsurface, with_states,
             with_surface_tree_downward,
         },
         shell::xdg::{
@@ -54,6 +52,7 @@ struct State {
     compositor_state: CompositorState,
     shm_state: ShmState,
     xdg_shell_state: XdgShellState,
+    space: Space<Window>,
     seat_state: SeatState<Self>,
     exit: Option<Result<(), SwapBuffersError>>,
 }
@@ -68,6 +67,75 @@ struct ClientState {
 impl ClientData for ClientState {}
 
 #[cfg(target_os = "linux")]
+fn cascade_position(
+    previous: Option<Point<i32, Logical>>,
+    available: Size<i32, Logical>,
+) -> Point<i32, Logical> {
+    const STEP: i32 = 32;
+    let next = |offset: i32, limit: i32| {
+        if limit - offset >= STEP {
+            offset + STEP
+        } else {
+            STEP.min(limit)
+        }
+    };
+    let previous = previous.unwrap_or_default();
+    (next(previous.x, available.w), next(previous.y, available.h)).into()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cascade_advances_and_wraps_at_the_edges() {
+    let available = (80, 80).into();
+    let first = cascade_position(None, available);
+    let second = cascade_position(Some(first), available);
+    assert_eq!(first, (32, 32).into());
+    assert_eq!(second, (64, 64).into());
+    assert_eq!(cascade_position(Some(second), available), first);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cascade_uses_the_remaining_axis_for_wide_windows() {
+    let previous = Some((32, 32).into());
+    assert_eq!(cascade_position(previous, (0, 100).into()), (0, 64).into());
+    assert_eq!(cascade_position(previous, (10, 0).into()), (10, 0).into());
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    fn mapped_window(&self, surface: &WlSurface) -> Option<&Window> {
+        self.space.elements().find(|window| {
+            window
+                .toplevel()
+                .is_some_and(|top| top.wl_surface() == surface)
+        })
+    }
+
+    fn unmap_window(&mut self, surface: &WlSurface) -> bool {
+        let Some(window) = self.mapped_window(surface).cloned() else {
+            return false;
+        };
+        self.space.unmap_elem(&window);
+        self.backend.window().request_redraw();
+        true
+    }
+
+    fn map_window(&mut self, toplevel: ToplevelSurface) {
+        let window = Window::new_wayland_window(toplevel);
+        window.on_commit();
+        let previous = self
+            .space
+            .elements()
+            .next_back()
+            .and_then(|top| self.space.element_location(top));
+        let available = self.backend.window_size().to_logical(1) - window.geometry().size;
+        self.space
+            .map_element(window, cascade_position(previous, available), false);
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -78,52 +146,68 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
-        let toplevel = self
+        let Some(toplevel) = self
             .xdg_shell_state
             .toplevel_surfaces()
             .iter()
-            .find(|toplevel| toplevel.wl_surface() == surface);
-
-        if let Some(toplevel) = toplevel {
-            // Check the attachment before the renderer consumes it.
-            let (has_attachment, removes_buffer) = with_states(surface, |states| {
-                let mut attributes = states.cached_state.get::<SurfaceAttributes>();
-                let buffer = &attributes.current().buffer;
-                (
-                    matches!(buffer, Some(BufferAssignment::NewBuffer(_))),
-                    matches!(buffer, Some(BufferAssignment::Removed)),
-                )
-            });
-
-            if has_attachment {
-                if !toplevel.ensure_configured() {
-                    return;
-                }
-            } else if removes_buffer
-                && with_renderer_surface_state(surface, |state| state.buffer().is_some())
-                    .unwrap_or(false)
+            .find(|toplevel| toplevel.wl_surface() == surface)
+        else {
+            on_commit_buffer_handler::<Self>(surface);
+            if !is_sync_subsurface(surface)
+                && let Some(mut root) = get_parent(surface)
             {
-                // Unmapping invalidates the old configure and its acknowledgement.
-                with_states(surface, |states| {
-                    if let Some(role) = states.data_map.get::<XdgToplevelSurfaceData>()
-                        && let Ok(mut role) = role.lock()
-                    {
-                        *role = Default::default();
-                    }
-                });
-            } else if !toplevel.is_initial_configure_sent() {
-                toplevel.send_configure();
+                while let Some(parent) = get_parent(&root) {
+                    root = parent;
+                }
+                if let Some(window) = self.mapped_window(&root) {
+                    window.on_commit();
+                    self.backend.window().request_redraw();
+                }
             }
+            return;
+        };
+
+        // Check the attachment before the renderer consumes it.
+        let (has_attachment, removes_buffer) = with_states(surface, |states| {
+            let mut attributes = states.cached_state.get::<SurfaceAttributes>();
+            let buffer = &attributes.current().buffer;
+            (
+                matches!(buffer, Some(BufferAssignment::NewBuffer(_))),
+                matches!(buffer, Some(BufferAssignment::Removed)),
+            )
+        });
+
+        if has_attachment && !toplevel.ensure_configured() {
+            return;
+        }
+        if !has_attachment && !toplevel.is_initial_configure_sent() {
+            toplevel.send_configure();
         }
 
         on_commit_buffer_handler::<Self>(surface);
-        if toplevel.is_some() || get_parent(surface).is_some() {
+        if removes_buffer {
+            if !self.unmap_window(surface) {
+                return;
+            }
+            // Unmapping invalidates the old configure and its acknowledgement.
+            with_states(surface, |states| {
+                if let Some(role) = states.data_map.get::<XdgToplevelSurfaceData>()
+                    && let Ok(mut role) = role.lock()
+                {
+                    *role = Default::default();
+                }
+            });
+        } else if let Some(window) = self.mapped_window(surface) {
+            window.on_commit();
+            self.backend.window().request_redraw();
+        } else if has_attachment {
+            self.map_window(toplevel.clone());
             self.backend.window().request_redraw();
         }
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
-        if get_parent(surface).is_some() {
+        if !self.unmap_window(surface) && get_parent(surface).is_some() {
             self.backend.window().request_redraw();
         }
     }
@@ -167,7 +251,7 @@ impl XdgShellHandler for State {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        self.backend.window().request_redraw();
+        self.unmap_window(surface.wl_surface());
         eprintln!(
             "Osqira: destroyed XDG toplevel {}",
             surface.xdg_toplevel().id()
@@ -239,7 +323,7 @@ fn main() -> ExitCode {
 fn run() -> Result<(), Box<dyn Error>> {
     let _egl = unsafe { libloading::Library::new("libEGL.so.1") }
         .map_err(|error| format!("could not load libEGL.so.1: {error}"))?;
-    let attributes = Window::default_attributes()
+    let attributes = WinitWindow::default_attributes()
         .with_title("Osqira")
         .with_inner_size(PhysicalSize::new(1280, 800))
         .with_resizable(true);
@@ -258,11 +342,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             WinitEvent::CloseRequested => state.exit = Some(Ok(())),
             WinitEvent::Resized { .. } => state.backend.window().request_redraw(),
             WinitEvent::Redraw => {
-                if let Err(error) = redraw(
-                    &mut state.backend,
-                    state.xdg_shell_state.toplevel_surfaces(),
-                    start,
-                ) {
+                if let Err(error) = redraw(&mut state.backend, &state.space, start) {
                     state.exit = Some(Err(error));
                 }
             }
@@ -277,6 +357,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         compositor_state: CompositorState::new::<State>(&display_handle),
         shm_state: ShmState::new::<State>(&display_handle, []),
         xdg_shell_state: XdgShellState::new_with_capabilities::<State>(&display_handle, []),
+        space: Space::default(),
         seat_state: SeatState::new(),
         exit: None,
     };
@@ -313,7 +394,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 #[cfg(target_os = "linux")]
 fn redraw(
     backend: &mut WinitGraphicsBackend<GlesRenderer>,
-    toplevels: &[ToplevelSurface],
+    space: &Space<Window>,
     start: Instant,
 ) -> Result<(), SwapBuffersError> {
     let size = backend.window_size();
@@ -325,21 +406,8 @@ fn redraw(
     let scale = 1.0;
     let elements = {
         let (renderer, mut framebuffer) = backend.bind()?;
-        // shortcut: toplevels share a fixed origin until window placement is implemented.
-        let elements: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = toplevels
-            .iter()
-            .rev()
-            .flat_map(|toplevel| {
-                render_elements_from_surface_tree(
-                    renderer,
-                    toplevel.wl_surface(),
-                    (32, 32),
-                    scale,
-                    1.0,
-                    Kind::Unspecified,
-                )
-            })
-            .collect();
+        let elements =
+            space.render_elements_for_region(renderer, &bounds.to_logical(1), scale, 1.0);
         // EGL window buffers use a bottom-left origin.
         let mut frame = renderer.render(&mut framebuffer, size, Transform::Flipped180)?;
         frame.clear(Color32F::new(0.055, 0.063, 0.078, 1.0), &[bounds])?;
@@ -355,7 +423,7 @@ fn redraw(
         .filter(|element| element.geometry(scale.into()).overlaps(bounds))
         .map(Element::id)
         .collect();
-    for toplevel in toplevels {
+    for toplevel in space.elements().filter_map(Window::toplevel) {
         with_surface_tree_downward(
             toplevel.wl_surface(),
             (),
