@@ -7,17 +7,25 @@ use std::{collections::HashSet, sync::Arc, time::Instant};
 use smithay::{
     backend::{
         SwapBuffersError,
+        input::{
+            AbsolutePositionEvent, Axis, ButtonState, Event, InputEvent, KeyState,
+            KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+        },
         renderer::{
             Color32F, Frame, Renderer,
             element::{Element, Id},
             gles::GlesRenderer,
-            utils::{draw_render_elements, on_commit_buffer_handler},
+            utils::{draw_render_elements, on_commit_buffer_handler, with_renderer_surface_state},
         },
-        winit::{WinitEvent, WinitGraphicsBackend, init_from_attributes},
+        winit::{WinitEvent, WinitGraphicsBackend, WinitInput, init_from_attributes},
     },
-    delegate_compositor, delegate_shm, delegate_xdg_shell,
-    desktop::{Space, Window},
-    input::{SeatHandler, SeatState},
+    delegate_compositor, delegate_seat, delegate_shm, delegate_xdg_shell,
+    desktop::{Space, Window, WindowSurfaceType},
+    input::{
+        SeatHandler, SeatState,
+        keyboard::{FilterResult, KeyboardHandle, Keycode},
+        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+    },
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
         wayland_server::{
@@ -29,7 +37,7 @@ use smithay::{
         },
         winit::{dpi::PhysicalSize, window::Window as WinitWindow},
     },
-    utils::{Logical, Point, Rectangle, Serial, Size, Transform},
+    utils::{Clock, Logical, Monotonic, Point, Rectangle, SERIAL_COUNTER, Serial, Size, Transform},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -54,6 +62,14 @@ struct State {
     xdg_shell_state: XdgShellState,
     space: Space<Window>,
     seat_state: SeatState<Self>,
+    keyboard: KeyboardHandle<Self>,
+    pointer: PointerHandle<Self>,
+    keys: Vec<Keycode>,
+    buttons: Vec<u32>,
+    pointer_position: Option<Point<f64, Logical>>,
+    scene_changed: bool,
+    pointer_target: Option<(WlSurface, Point<f64, Logical>)>,
+    host_focused: bool,
     exit: Option<Result<(), SwapBuffersError>>,
 }
 
@@ -117,6 +133,10 @@ impl State {
             return false;
         };
         self.space.unmap_elem(&window);
+        self.scene_changed = true;
+        if self.keyboard.current_focus().as_ref() == Some(surface) {
+            self.set_focus(None, SERIAL_COUNTER.next_serial());
+        }
         self.backend.window().request_redraw();
         true
     }
@@ -136,6 +156,223 @@ impl State {
 }
 
 #[cfg(target_os = "linux")]
+fn update_pressed<T: PartialEq>(pressed: &mut Vec<T>, code: T, down: bool) -> bool {
+    match (pressed.iter().position(|item| *item == code), down) {
+        (None, true) => pressed.push(code),
+        (Some(index), false) => {
+            pressed.swap_remove(index);
+        }
+        _ => return false,
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pressed_state_filters_duplicates_and_late_releases() {
+    let mut keys = Vec::new();
+    assert!(update_pressed(&mut keys, 1, true));
+    assert!(!update_pressed(&mut keys, 1, true));
+    assert!(update_pressed(&mut keys, 2, true));
+    assert!(update_pressed(&mut keys, 1, false));
+    assert_eq!(keys, [2]);
+    keys.clear();
+    assert!(!update_pressed(&mut keys, 2, false));
+    assert!(update_pressed(&mut keys, 2, true));
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    fn set_focus(&mut self, focus: Option<WlSurface>, serial: Serial) {
+        let previous = self.keyboard.current_focus();
+        if previous == focus {
+            return;
+        }
+        for (surface, active) in [(previous.as_ref(), false), (focus.as_ref(), true)] {
+            if let Some(window) = surface.and_then(|surface| self.mapped_window(surface))
+                && window.set_activated(active)
+                && let Some(top) = window.toplevel()
+            {
+                top.send_pending_configure();
+            }
+        }
+        self.keyboard.clone().set_focus(self, focus, serial);
+    }
+
+    fn focus_under_pointer(&mut self, serial: Serial) {
+        let selected = self
+            .pointer_position
+            .and_then(|position| self.space.element_under(position))
+            .map(|(window, _)| window.clone());
+        if let Some(window) = &selected
+            && self.space.elements().next_back() != Some(window)
+        {
+            self.space.raise_element(window, false);
+            self.backend.window().request_redraw();
+        }
+        let focus = selected
+            .as_ref()
+            .and_then(Window::toplevel)
+            .map(|top| top.wl_surface().clone());
+        self.set_focus(focus, serial);
+    }
+
+    fn pointer_motion(&mut self, location: Point<f64, Logical>, time: u32) {
+        let target = if !self.host_focused {
+            None
+        } else if !self.buttons.is_empty() {
+            self.pointer_target.clone()
+        } else {
+            self.space
+                .element_under(location)
+                .and_then(|(window, origin)| {
+                    let (surface, offset) =
+                        window.surface_under(location - origin.to_f64(), WindowSurfaceType::ALL)?;
+                    Some((surface, (origin + offset).to_f64()))
+                })
+        };
+        if target == self.pointer_target && self.pointer_position == Some(location) {
+            return;
+        }
+        self.pointer_position = Some(location);
+        self.pointer_target.clone_from(&target);
+        let pointer = self.pointer.clone();
+        pointer.motion(
+            self,
+            target,
+            &MotionEvent {
+                location,
+                serial: SERIAL_COUNTER.next_serial(),
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    fn grab_is_mapped(&self) -> bool {
+        let Some((surface, _)) = &self.pointer_target else {
+            return true;
+        };
+        let mut surface = surface.clone();
+        loop {
+            if !surface.is_alive()
+                || !with_renderer_surface_state(&surface, |state| state.buffer().is_some())
+                    .unwrap_or(false)
+            {
+                return false;
+            }
+            let Some(parent) = get_parent(&surface) else {
+                return self.mapped_window(&surface).is_some();
+            };
+            surface = parent;
+        }
+    }
+
+    fn refresh_pointer(&mut self) {
+        let time = Clock::<Monotonic>::new().now().as_millis();
+        if !self.buttons.is_empty() {
+            if self.host_focused && self.grab_is_mapped() {
+                return;
+            }
+            while let Some(button) = self.buttons.pop() {
+                self.send_button(button, ButtonState::Released, time);
+            }
+        }
+        if let Some(location) = self.pointer_position {
+            self.pointer_motion(location, time);
+        }
+    }
+
+    fn send_button(&mut self, button: u32, state: ButtonState, time: u32) {
+        let serial = SERIAL_COUNTER.next_serial();
+        let pointer = self.pointer.clone();
+        if state == ButtonState::Pressed && self.buttons.len() == 1 {
+            self.focus_under_pointer(serial);
+        }
+        pointer.button(
+            self,
+            &ButtonEvent {
+                button,
+                state,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
+    fn send_key(&mut self, key: Keycode, state: KeyState, time: u32) {
+        self.keyboard.clone().input(
+            self,
+            key,
+            state,
+            SERIAL_COUNTER.next_serial(),
+            time,
+            |_, _, _| FilterResult::<()>::Forward,
+        );
+    }
+
+    fn host_focus(&mut self, focused: bool) {
+        self.host_focused = focused;
+        if !focused {
+            let time = Clock::<Monotonic>::new().now().as_millis();
+            while let Some(key) = self.keys.pop() {
+                self.send_key(key, KeyState::Released, time);
+            }
+            self.set_focus(None, SERIAL_COUNTER.next_serial());
+        }
+        self.refresh_pointer();
+    }
+
+    fn input(&mut self, event: InputEvent<WinitInput>) {
+        match event {
+            InputEvent::PointerMotionAbsolute { event } => {
+                self.pointer_motion((event.x(), event.y()).into(), event.time_msec());
+            }
+            _ if !self.host_focused => {}
+            InputEvent::Keyboard { event } => {
+                let key = event.key_code();
+                if update_pressed(&mut self.keys, key, event.state() == KeyState::Pressed) {
+                    self.send_key(key, event.state(), event.time_msec());
+                }
+            }
+            InputEvent::PointerButton { event } => {
+                let button = event.button_code();
+                if update_pressed(
+                    &mut self.buttons,
+                    button,
+                    event.state() == ButtonState::Pressed,
+                ) {
+                    self.send_button(button, event.state(), event.time_msec());
+                    if self.buttons.is_empty() {
+                        self.refresh_pointer();
+                    }
+                }
+            }
+            InputEvent::PointerAxis { event } => {
+                const UNITS_PER_NOTCH: f64 = 15.0;
+                let mut frame = AxisFrame::new(event.time_msec()).source(event.source());
+                for axis in [Axis::Horizontal, Axis::Vertical] {
+                    if let Some(value) = event.amount(axis) {
+                        frame = frame.value(axis, value);
+                    } else if let Some(steps) =
+                        event.amount_v120(axis).filter(|value| *value != 0.0)
+                    {
+                        frame = frame
+                            .value(axis, steps * UNITS_PER_NOTCH / 120.0)
+                            .v120(axis, steps.round() as i32);
+                    }
+                }
+                let pointer = self.pointer.clone();
+                pointer.axis(self, frame);
+                pointer.frame(self);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl CompositorHandler for State {
     fn compositor_state(&mut self) -> &mut CompositorState {
         &mut self.compositor_state
@@ -146,6 +383,7 @@ impl CompositorHandler for State {
     }
 
     fn commit(&mut self, surface: &WlSurface) {
+        self.scene_changed = true;
         let Some(toplevel) = self
             .xdg_shell_state
             .toplevel_surfaces()
@@ -207,6 +445,7 @@ impl CompositorHandler for State {
     }
 
     fn destroyed(&mut self, surface: &WlSurface) {
+        self.scene_changed = true;
         if !self.unmap_window(surface) && get_parent(surface).is_some() {
             self.backend.window().request_redraw();
         }
@@ -225,7 +464,6 @@ impl BufferHandler for State {
     fn buffer_destroyed(&mut self, _buffer: &WlBuffer) {}
 }
 
-// Smithay's XDG popup dispatch requires a seat handler even with an empty seat state.
 #[cfg(target_os = "linux")]
 impl SeatHandler for State {
     type KeyboardFocus = WlSurface;
@@ -300,6 +538,8 @@ fn configure_existing_toplevel(surface: &ToplevelSurface) {
 #[cfg(target_os = "linux")]
 delegate_compositor!(State);
 #[cfg(target_os = "linux")]
+delegate_seat!(State);
+#[cfg(target_os = "linux")]
 delegate_shm!(State);
 #[cfg(target_os = "linux")]
 delegate_xdg_shell!(State);
@@ -346,19 +586,32 @@ fn run() -> Result<(), Box<dyn Error>> {
                     state.exit = Some(Err(error));
                 }
             }
-            _ => {}
+            WinitEvent::Input(event) => state.input(event),
+            WinitEvent::Focus(focused) => state.host_focus(focused),
         }
     })?;
 
     let display = Display::<State>::new()?;
     let mut display_handle = display.handle();
+    let mut seat_state = SeatState::new();
+    let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
+    let keyboard = seat.add_keyboard(Default::default(), 500, 25)?;
+    let pointer = seat.add_pointer();
     let mut state = State {
         backend,
         compositor_state: CompositorState::new::<State>(&display_handle),
         shm_state: ShmState::new::<State>(&display_handle, []),
         xdg_shell_state: XdgShellState::new_with_capabilities::<State>(&display_handle, []),
         space: Space::default(),
-        seat_state: SeatState::new(),
+        seat_state,
+        keyboard,
+        pointer,
+        keys: Vec::new(),
+        buttons: Vec::new(),
+        pointer_position: None,
+        scene_changed: false,
+        pointer_target: None,
+        host_focused: true,
         exit: None,
     };
     let socket = ListeningSocketSource::new_auto()?;
@@ -377,6 +630,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             // SAFETY: Dispatch keeps the registered display and its file descriptor alive.
             let display = unsafe { display.get_mut() };
             display.dispatch_clients(state)?;
+            if state.scene_changed {
+                state.scene_changed = false;
+                state.refresh_pointer();
+            }
             Ok(PostAction::Continue)
         },
     )?;
