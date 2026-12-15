@@ -22,9 +22,14 @@ use smithay::{
     delegate_compositor, delegate_seat, delegate_shm, delegate_xdg_shell,
     desktop::{Space, Window, WindowSurfaceType},
     input::{
-        SeatHandler, SeatState,
+        Seat, SeatHandler, SeatState,
         keyboard::{FilterResult, KeyboardHandle, Keycode},
-        pointer::{AxisFrame, ButtonEvent, MotionEvent, PointerHandle},
+        pointer::{
+            AxisFrame, ButtonEvent, ClickGrab, Focus, GestureHoldBeginEvent, GestureHoldEndEvent,
+            GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+            GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+            MotionEvent, PointerGrab, PointerHandle, PointerInnerHandle, RelativeMotionEvent,
+        },
     },
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
@@ -182,6 +187,194 @@ fn pressed_state_filters_duplicates_and_late_releases() {
 }
 
 #[cfg(target_os = "linux")]
+struct MoveGrab {
+    start: GrabStartData<State>,
+    window: Window,
+    origin: Point<i32, Logical>,
+    above: Vec<Window>,
+}
+
+#[cfg(target_os = "linux")]
+fn move_position(
+    origin: Point<i32, Logical>,
+    press: Point<f64, Logical>,
+    location: Point<f64, Logical>,
+) -> Point<i32, Logical> {
+    origin + (location - press).to_i32_round()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn move_preserves_press_offset_and_accumulates_fractional_motion() {
+    let origin = (32, 48).into();
+    let press = (52.25, 60.75).into();
+    assert_eq!(move_position(origin, press, (52.65, 60.35).into()), origin);
+    assert_eq!(
+        move_position(origin, press, (53.05, 59.95).into()),
+        (33, 47).into()
+    );
+    assert_eq!(
+        move_position(origin, press, (2.25, 5.75).into()),
+        (-18, -7).into()
+    );
+}
+
+#[cfg(target_os = "linux")]
+impl MoveGrab {
+    fn reposition(&mut self, state: &mut State, location: Point<f64, Logical>) {
+        let space = &mut state.space;
+        let Some(current) = space.element_location(&self.window) else {
+            return;
+        };
+        let next = move_position(self.origin, self.start.location, location);
+        if next == current {
+            return;
+        }
+        self.above.extend(
+            space
+                .elements()
+                .rev()
+                .take_while(|window| *window != &self.window)
+                .cloned(),
+        );
+        space.map_element(self.window.clone(), next, false);
+        while let Some(window) = self.above.pop() {
+            space.raise_element(&window, false);
+        }
+        state.backend.window().request_redraw();
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PointerGrab<State> for MoveGrab {
+    fn motion(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        self.reposition(data, event.location);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, None, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if event.button == self.start.button && event.state == ButtonState::Released {
+            handle.unset_grab(self, data, event.serial, event.time, false);
+        }
+    }
+
+    fn axis(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        frame: AxisFrame,
+    ) {
+        handle.axis(data, frame);
+    }
+
+    fn frame(&mut self, data: &mut State, handle: &mut PointerInnerHandle<'_, State>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeBeginEvent,
+    ) {
+        handle.gesture_swipe_begin(data, event);
+    }
+
+    fn gesture_swipe_update(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeUpdateEvent,
+    ) {
+        handle.gesture_swipe_update(data, event);
+    }
+
+    fn gesture_swipe_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureSwipeEndEvent,
+    ) {
+        handle.gesture_swipe_end(data, event);
+    }
+
+    fn gesture_pinch_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchBeginEvent,
+    ) {
+        handle.gesture_pinch_begin(data, event);
+    }
+
+    fn gesture_pinch_update(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchUpdateEvent,
+    ) {
+        handle.gesture_pinch_update(data, event);
+    }
+
+    fn gesture_pinch_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GesturePinchEndEvent,
+    ) {
+        handle.gesture_pinch_end(data, event);
+    }
+
+    fn gesture_hold_begin(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureHoldBeginEvent,
+    ) {
+        handle.gesture_hold_begin(data, event);
+    }
+
+    fn gesture_hold_end(
+        &mut self,
+        data: &mut State,
+        handle: &mut PointerInnerHandle<'_, State>,
+        event: &GestureHoldEndEvent,
+    ) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &GrabStartData<State> {
+        &self.start
+    }
+
+    fn unset(&mut self, data: &mut State) {
+        data.pointer_target = None;
+    }
+}
+
+#[cfg(target_os = "linux")]
 impl State {
     fn set_focus(&mut self, focus: Option<WlSurface>, serial: Serial) {
         let previous = self.keyboard.current_focus();
@@ -249,20 +442,17 @@ impl State {
         pointer.frame(self);
     }
 
-    fn grab_is_mapped(&self) -> bool {
-        let Some((surface, _)) = &self.pointer_target else {
-            return true;
-        };
+    fn window_for_surface(&self, surface: &WlSurface) -> Option<&Window> {
         let mut surface = surface.clone();
         loop {
             if !surface.is_alive()
                 || !with_renderer_surface_state(&surface, |state| state.buffer().is_some())
                     .unwrap_or(false)
             {
-                return false;
+                return None;
             }
             let Some(parent) = get_parent(&surface) else {
-                return self.mapped_window(&surface).is_some();
+                return self.mapped_window(&surface);
             };
             surface = parent;
         }
@@ -271,7 +461,12 @@ impl State {
     fn refresh_pointer(&mut self) {
         let time = Clock::<Monotonic>::new().now().as_millis();
         if !self.buttons.is_empty() {
-            if self.host_focused && self.grab_is_mapped() {
+            if self.host_focused
+                && self
+                    .pointer_target
+                    .as_ref()
+                    .is_none_or(|(surface, _)| self.window_for_surface(surface).is_some())
+            {
                 return;
             }
             while let Some(button) = self.buttons.pop() {
@@ -494,6 +689,41 @@ impl XdgShellHandler for State {
             "Osqira: destroyed XDG toplevel {}",
             surface.xdg_toplevel().id()
         );
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
+        let Some(pointer) = Seat::<Self>::from_resource(&seat).and_then(|seat| seat.get_pointer())
+        else {
+            return;
+        };
+        if !self.host_focused || pointer != self.pointer {
+            return;
+        }
+        let Some(Some(start)) = pointer.with_grab(|active, grab| {
+            (active == serial && grab.is::<ClickGrab<Self>>()).then(|| grab.start_data().clone())
+        }) else {
+            return;
+        };
+        let Some((focus, _)) = &start.focus else {
+            return;
+        };
+        let Some(window) = self.window_for_surface(focus) else {
+            return;
+        };
+        if window.toplevel() != Some(&surface) || !self.buttons.contains(&start.button) {
+            return;
+        }
+        let Some(origin) = self.space.element_location(window) else {
+            return;
+        };
+        let mut grab = MoveGrab {
+            start,
+            window: window.clone(),
+            origin,
+            above: Vec::new(),
+        };
+        grab.reposition(self, pointer.current_location());
+        pointer.set_grab(self, grab, serial, Focus::Clear);
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
