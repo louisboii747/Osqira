@@ -33,6 +33,7 @@ use smithay::{
     },
     reexports::{
         calloop::{EventLoop, Interest, Mode, PostAction, generic::Generic},
+        wayland_protocols::xdg::shell::server::xdg_toplevel::{self, ResizeEdge},
         wayland_server::{
             Client, Display, Resource,
             backend::ClientData,
@@ -51,8 +52,8 @@ use smithay::{
             with_surface_tree_downward,
         },
         shell::xdg::{
-            PopupSurface, PositionerState, ToplevelSurface, XdgShellHandler, XdgShellState,
-            XdgToplevelSurfaceData,
+            Configure, PopupSurface, PositionerState, SurfaceCachedState, ToplevelSurface,
+            XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
         },
         shm::{ShmHandler, ShmState},
         socket::ListeningSocketSource,
@@ -66,6 +67,8 @@ struct State {
     shm_state: ShmState,
     xdg_shell_state: XdgShellState,
     space: Space<Window>,
+    resizes: Vec<PendingResize>,
+    above: Vec<Window>,
     seat_state: SeatState<Self>,
     keyboard: KeyboardHandle<Self>,
     pointer: PointerHandle<Self>,
@@ -137,6 +140,7 @@ impl State {
         let Some(window) = self.mapped_window(surface).cloned() else {
             return false;
         };
+        self.resizes.retain(|r| r.surface.wl_surface() != surface);
         self.space.unmap_elem(&window);
         self.scene_changed = true;
         if self.keyboard.current_focus().as_ref() == Some(surface) {
@@ -191,7 +195,6 @@ struct MoveGrab {
     start: GrabStartData<State>,
     window: Window,
     origin: Point<i32, Logical>,
-    above: Vec<Window>,
 }
 
 #[cfg(target_os = "linux")]
@@ -220,33 +223,313 @@ fn move_preserves_press_offset_and_accumulates_fractional_motion() {
 }
 
 #[cfg(target_os = "linux")]
-impl MoveGrab {
-    fn reposition(&mut self, state: &mut State, location: Point<f64, Logical>) {
-        let space = &mut state.space;
-        let Some(current) = space.element_location(&self.window) else {
-            return;
+struct ResizeGrab {
+    start: GrabStartData<State>,
+    surface: ToplevelSurface,
+}
+
+#[cfg(target_os = "linux")]
+enum WindowGrab {
+    Move(MoveGrab),
+    Resize(ResizeGrab),
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+struct ResizeEdges {
+    horizontal: i32,
+    vertical: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl ResizeEdges {
+    fn new(edge: ResizeEdge) -> Option<Self> {
+        use ResizeEdge::*;
+        let (horizontal, vertical) = match edge {
+            TopLeft => (-1, -1),
+            Top => (0, -1),
+            TopRight => (1, -1),
+            Left => (-1, 0),
+            Right => (1, 0),
+            BottomLeft => (-1, 1),
+            Bottom => (0, 1),
+            BottomRight => (1, 1),
+            _ => return Option::None,
         };
-        let next = move_position(self.origin, self.start.location, location);
-        if next == current {
-            return;
+        Some(Self {
+            horizontal,
+            vertical,
+        })
+    }
+
+    fn size(
+        self,
+        initial: Size<i32, Logical>,
+        delta: Point<i32, Logical>,
+        limits: SurfaceCachedState,
+    ) -> Size<i32, Logical> {
+        let dimension = |value: i32, change: i32, direction: i32, min: i32, max: i32| {
+            let min = min.max(1);
+            let max = if max == 0 { i32::MAX } else { max.max(min) };
+            value
+                .saturating_add(change.saturating_mul(direction))
+                .clamp(min, max)
+        };
+        let min = limits.min_size;
+        let max = limits.max_size;
+        (
+            dimension(initial.w, delta.x, self.horizontal, min.w, max.w),
+            dimension(initial.h, delta.y, self.vertical, min.h, max.h),
+        )
+            .into()
+    }
+
+    fn anchor(
+        self,
+        initial: Rectangle<i32, Logical>,
+        committed: Size<i32, Logical>,
+    ) -> Point<i32, Logical> {
+        let mut origin = initial.loc;
+        if self.horizontal < 0 {
+            origin.x += initial.size.w - committed.w;
         }
-        self.above.extend(
-            space
-                .elements()
-                .rev()
-                .take_while(|window| *window != &self.window)
-                .cloned(),
-        );
-        space.map_element(self.window.clone(), next, false);
-        while let Some(window) = self.above.pop() {
-            space.raise_element(&window, false);
+        if self.vertical < 0 {
+            origin.y += initial.size.h - committed.h;
         }
-        state.backend.window().request_redraw();
+        origin
     }
 }
 
 #[cfg(target_os = "linux")]
-impl PointerGrab<State> for MoveGrab {
+fn size_limits(surface: &ToplevelSurface) -> SurfaceCachedState {
+    with_states(surface.wl_surface(), |states| {
+        *states.cached_state.get::<SurfaceCachedState>().current()
+    })
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resize_moves_only_the_requested_edges() {
+    use ResizeEdge::*;
+    let initial = Rectangle::new((10, 20).into(), (100, 80).into());
+    for (edge, size, origin) in [
+        (TopLeft, (75, 65), (35, 35)),
+        (Top, (100, 65), (10, 35)),
+        (TopRight, (125, 65), (10, 35)),
+        (Right, (125, 80), (10, 20)),
+        (BottomRight, (125, 95), (10, 20)),
+        (Bottom, (100, 95), (10, 20)),
+        (BottomLeft, (75, 95), (35, 20)),
+        (Left, (75, 80), (35, 20)),
+    ] {
+        let edges = ResizeEdges::new(edge).unwrap();
+        let requested = edges.size(initial.size, (25, 15).into(), SurfaceCachedState::default());
+        assert_eq!(requested, size.into(), "{edge:?}");
+        assert_eq!(edges.anchor(initial, requested), origin.into(), "{edge:?}");
+    }
+    assert!(ResizeEdges::new(None).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resize_clamps_each_axis_and_anchors_the_actual_commit() {
+    let edges = ResizeEdges::new(ResizeEdge::TopLeft).unwrap();
+    let initial = Rectangle::new((10, 20).into(), (100, 80).into());
+    let limits = SurfaceCachedState {
+        min_size: (50, 0).into(),
+        max_size: (0, 120).into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        edges.size(initial.size, (200, -100).into(), limits),
+        (50, 120).into()
+    );
+    assert_eq!(
+        edges.size(initial.size, (-200, 100).into(), limits),
+        (300, 1).into()
+    );
+    assert_eq!(edges.anchor(initial, (56, 112).into()), (54, -12).into());
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum ResizePhase {
+    Ready,
+    WaitingForAck(Serial),
+    WaitingForCommit(Serial),
+}
+
+#[cfg(target_os = "linux")]
+impl ResizePhase {
+    fn acknowledge(&mut self, serial: Serial) {
+        if matches!(self, Self::WaitingForAck(sent) if serial >= *sent) {
+            *self = Self::Ready;
+        }
+    }
+
+    fn finished(&self, serial: Serial) -> bool {
+        matches!(self, Self::WaitingForCommit(last) if serial >= *last)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resize_ignores_stale_acks_and_waits_for_the_final_commit_across_wraparound() {
+    let mut phase = ResizePhase::WaitingForAck(u32::MAX.into());
+    phase.acknowledge((u32::MAX - 1).into());
+    assert_ne!(phase, ResizePhase::Ready);
+    phase.acknowledge(1.into());
+    assert_eq!(phase, ResizePhase::Ready);
+    phase = ResizePhase::WaitingForCommit(2.into());
+    phase.acknowledge(2.into());
+    assert!(!phase.finished(u32::MAX.into()));
+    assert!(!phase.finished(1.into()));
+    assert!(phase.finished(2.into()));
+    assert!(phase.finished(3.into()));
+}
+
+#[cfg(target_os = "linux")]
+struct PendingResize {
+    surface: ToplevelSurface,
+    edges: ResizeEdges,
+    initial: Rectangle<i32, Logical>,
+    desired: Size<i32, Logical>,
+    first: Serial,
+    phase: ResizePhase,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingResize {
+    fn flush(&mut self) {
+        if self.phase == ResizePhase::Ready {
+            self.surface
+                .with_pending_state(|state| state.size = Some(self.desired));
+            if let Some(serial) = self.surface.send_pending_configure() {
+                self.phase = ResizePhase::WaitingForAck(serial);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ResizeGrab {
+    fn update(&self, state: &mut State, location: Point<f64, Logical>) {
+        let Some(resize) = state.resizes.iter_mut().find(|r| r.surface == self.surface) else {
+            return;
+        };
+        let delta = (location - self.start.location).to_i32_round();
+        let limits = size_limits(&self.surface);
+        let size = resize.edges.size(resize.initial.size, delta, limits);
+        if size != resize.desired {
+            resize.desired = size;
+            resize.flush();
+        }
+    }
+
+    fn finish(&self, state: &mut State) {
+        let Some(resize) = state.resizes.iter_mut().find(|r| r.surface == self.surface) else {
+            return;
+        };
+        self.surface.with_pending_state(|pending| {
+            pending.states.unset(xdg_toplevel::State::Resizing);
+            pending.size = Some(resize.desired);
+        });
+        resize.phase = ResizePhase::WaitingForCommit(self.surface.send_configure());
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl State {
+    fn position_window(&mut self, window: &Window, next: Point<i32, Logical>) -> bool {
+        if self
+            .space
+            .element_location(window)
+            .is_none_or(|current| current == next)
+        {
+            return false;
+        }
+        self.above.extend(
+            self.space
+                .elements()
+                .rev()
+                .take_while(|other| *other != window)
+                .cloned(),
+        );
+        self.space.map_element(window.clone(), next, false);
+        while let Some(other) = self.above.pop() {
+            self.space.raise_element(&other, false);
+        }
+        true
+    }
+
+    fn grab_target(
+        &self,
+        surface: &ToplevelSurface,
+        seat: &WlSeat,
+        serial: Serial,
+    ) -> Option<(GrabStartData<Self>, Window)> {
+        let pointer = Seat::<Self>::from_resource(seat)?.get_pointer()?;
+        if !self.host_focused || pointer != self.pointer {
+            return None;
+        }
+        let start = pointer.with_grab(|active, grab| {
+            (active == serial && grab.is::<ClickGrab<Self>>()).then(|| grab.start_data().clone())
+        })??;
+        let (focus, _) = start.focus.as_ref()?;
+        let window = self.window_for_surface(focus)?;
+        if window.toplevel() != Some(surface) || !self.buttons.contains(&start.button) {
+            return None;
+        }
+        Some((start, window.clone()))
+    }
+
+    fn commit_resize(&mut self, window: &Window, surface: &WlSurface) {
+        let Some(index) = self
+            .resizes
+            .iter()
+            .position(|r| r.surface.wl_surface() == surface)
+        else {
+            return;
+        };
+        let Some(serial) = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<XdgToplevelSurfaceData>()?
+                .lock()
+                .ok()?
+                .current_serial
+        }) else {
+            return;
+        };
+        let resize = &self.resizes[index];
+        if serial < resize.first {
+            return;
+        }
+        let next = resize.edges.anchor(resize.initial, window.geometry().size);
+        if resize.phase.finished(serial) {
+            self.resizes.swap_remove(index);
+        }
+        self.position_window(window, next);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl WindowGrab {
+    fn update(&self, data: &mut State, location: Point<f64, Logical>) {
+        match self {
+            Self::Move(grab) => {
+                let next = move_position(grab.origin, grab.start.location, location);
+                if data.position_window(&grab.window, next) {
+                    data.backend.window().request_redraw();
+                }
+            }
+            Self::Resize(grab) => grab.update(data, location),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl PointerGrab<State> for WindowGrab {
     fn motion(
         &mut self,
         data: &mut State,
@@ -255,7 +538,7 @@ impl PointerGrab<State> for MoveGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
-        self.reposition(data, event.location);
+        self.update(data, event.location);
     }
 
     fn relative_motion(
@@ -275,7 +558,7 @@ impl PointerGrab<State> for MoveGrab {
         event: &ButtonEvent,
     ) {
         handle.button(data, event);
-        if event.button == self.start.button && event.state == ButtonState::Released {
+        if event.button == self.start_data().button && event.state == ButtonState::Released {
             handle.unset_grab(self, data, event.serial, event.time, false);
         }
     }
@@ -366,10 +649,16 @@ impl PointerGrab<State> for MoveGrab {
     }
 
     fn start_data(&self) -> &GrabStartData<State> {
-        &self.start
+        match self {
+            Self::Move(grab) => &grab.start,
+            Self::Resize(grab) => &grab.start,
+        }
     }
 
     fn unset(&mut self, data: &mut State) {
+        if let Self::Resize(grab) = self {
+            grab.finish(data);
+        }
         data.pointer_target = None;
     }
 }
@@ -632,6 +921,9 @@ impl CompositorHandler for State {
             });
         } else if let Some(window) = self.mapped_window(surface) {
             window.on_commit();
+            if !self.resizes.is_empty() {
+                self.commit_resize(&window.clone(), surface);
+            }
             self.backend.window().request_redraw();
         } else if has_attachment {
             self.map_window(toplevel.clone());
@@ -692,38 +984,80 @@ impl XdgShellHandler for State {
     }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: WlSeat, serial: Serial) {
-        let Some(pointer) = Seat::<Self>::from_resource(&seat).and_then(|seat| seat.get_pointer())
-        else {
+        let Some((start, window)) = self.grab_target(&surface, &seat, serial) else {
             return;
         };
-        if !self.host_focused || pointer != self.pointer {
-            return;
-        }
-        let Some(Some(start)) = pointer.with_grab(|active, grab| {
-            (active == serial && grab.is::<ClickGrab<Self>>()).then(|| grab.start_data().clone())
-        }) else {
+        let Some(origin) = self.space.element_location(&window) else {
             return;
         };
-        let Some((focus, _)) = &start.focus else {
-            return;
-        };
-        let Some(window) = self.window_for_surface(focus) else {
-            return;
-        };
-        if window.toplevel() != Some(&surface) || !self.buttons.contains(&start.button) {
-            return;
-        }
-        let Some(origin) = self.space.element_location(window) else {
-            return;
-        };
-        let mut grab = MoveGrab {
+        self.resizes.retain(|r| r.surface != surface);
+        let grab = WindowGrab::Move(MoveGrab {
             start,
-            window: window.clone(),
+            window,
             origin,
-            above: Vec::new(),
-        };
-        grab.reposition(self, pointer.current_location());
+        });
+        let pointer = self.pointer.clone();
+        grab.update(self, pointer.current_location());
         pointer.set_grab(self, grab, serial, Focus::Clear);
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        seat: WlSeat,
+        serial: Serial,
+        edge: ResizeEdge,
+    ) {
+        let Some(edges) = ResizeEdges::new(edge) else {
+            return;
+        };
+        let Some((start, window)) = self.grab_target(&surface, &seat, serial) else {
+            return;
+        };
+        let Some(initial) = self.space.element_geometry(&window) else {
+            return;
+        };
+        let pointer = self.pointer.clone();
+        let limits = size_limits(&surface);
+        let desired = edges.size(
+            initial.size,
+            (pointer.current_location() - start.location).to_i32_round(),
+            limits,
+        );
+        surface.with_pending_state(|state| {
+            state.states.set(xdg_toplevel::State::Resizing);
+            state.size = Some(desired);
+        });
+        let first = surface.send_configure();
+        self.resizes.retain(|r| r.surface != surface);
+        self.resizes.push(PendingResize {
+            surface: surface.clone(),
+            edges,
+            initial,
+            desired,
+            first,
+            phase: ResizePhase::WaitingForAck(first),
+        });
+        pointer.set_grab(
+            self,
+            WindowGrab::Resize(ResizeGrab { start, surface }),
+            serial,
+            Focus::Clear,
+        );
+    }
+
+    fn ack_configure(&mut self, surface: WlSurface, configure: Configure) {
+        if let Configure::Toplevel(configure) = configure
+            && let Some(resize) = self
+                .resizes
+                .iter_mut()
+                .find(|r| r.surface.wl_surface() == &surface)
+        {
+            resize.phase.acknowledge(configure.serial);
+            if configure.state.size != Some(resize.desired) {
+                resize.flush();
+            }
+        }
     }
 
     fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
@@ -833,6 +1167,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         shm_state: ShmState::new::<State>(&display_handle, []),
         xdg_shell_state: XdgShellState::new_with_capabilities::<State>(&display_handle, []),
         space: Space::default(),
+        resizes: Vec::new(),
+        above: Vec::new(),
         seat_state,
         keyboard,
         pointer,
